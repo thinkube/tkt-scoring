@@ -13,12 +13,14 @@ spec:
     name: scoring
     replicas: 1
 
-  # One CPU container: the metrics of version 1 need no GPU.
+  # One CPU container: the metrics of version 1 need no GPU. Size large
+  # (1 GiB, 2 CPU): sacreBLEU on about a thousand paragraphs, and a bootstrap
+  # of a thousand samples over them, for several requests at once.
   containers:
     - name: scoring
       build: .
       port: 8080
-      size: small
+      size: large
       health: /health
       test:
         enabled: true
