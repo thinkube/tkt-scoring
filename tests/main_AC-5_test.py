@@ -20,6 +20,12 @@ def _load():
     app.dependency_overrides[control_client] = lambda: httpx.Client(
         transport=httpx.MockTransport(lambda req: httpx.Response(200))
     )
+    # The LLM gateway lists no model, so no metric is a model metric.
+    from app.gateway import gateway_client
+
+    app.dependency_overrides[gateway_client] = lambda: httpx.Client(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"data": []}))
+    )
     return app, score_text
 
 

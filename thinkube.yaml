@@ -13,7 +13,8 @@ spec:
     name: scoring
     replicas: 1
 
-  # One CPU container: the metrics of version 1 need no GPU. Size large
+  # One CPU container: its own metrics need no GPU, and the model metrics run
+  # on the LLM gateway's GPUs. Size large
   # (1 GiB, 2 CPU): sacreBLEU on about a thousand paragraphs, and a bootstrap
   # of a thousand samples over them, for several requests at once.
   containers:
@@ -27,6 +28,13 @@ spec:
         image: "python-base:3.12-slim"
         command: "./run_tests.sh"
         one: "./run_tests.sh <file>"
+
+  # The model metrics (COMET) are scored by translation quality models the
+  # LLM gateway serves.
+  dependencies:
+    - name: llm-gateway
+      type: llm-proxy
+      env: LLM_GATEWAY_URL
 
   env:
     - name: THINKUBE_CONTROL_URL

@@ -7,17 +7,19 @@ import os
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
-from fastapi import Depends, FastAPI, HTTPException
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel
 
 from app.auth import require_thinkube_token
 from app.answers import NORMALISATION, score_answers
 from app.classification import score_classification
-from app.compare import compare_systems
+from app.compare import ACCEPTED_METRICS, compare_segment_scores, compare_systems, check_run
+from app.gateway import gateway_client, score_segments, served_names, single_references
 from app.rouge_metrics import ROUGE_METRICS, score_rouge
 from app.retrieval import DEFINITIONS, score_retrieval
 from app.sacrebleu_metrics import SACREBLEU_METRICS, score_sacrebleu
-from app.settings import control_url
+from app.settings import control_url, gateway_url
 
 TEXT_METRICS = SACREBLEU_METRICS | ROUGE_METRICS
 
@@ -25,8 +27,9 @@ TEXT_METRICS = SACREBLEU_METRICS | ROUGE_METRICS
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Refuses to start without THINKUBE_CONTROL_URL."""
+    """Refuses to start without THINKUBE_CONTROL_URL or LLM_GATEWAY_URL."""
     app.state.control_url = control_url(os.environ)
+    app.state.gateway_url = gateway_url(os.environ)
     yield
 
 
@@ -46,24 +49,62 @@ class TextScoreRequest(BaseModel):
     hypotheses: list[str]
     references: list[list[str]]
     metrics: list[str]
+    # The source of each hypothesis, for the model metrics that read it.
+    sources: list[str] | None = None
 
 
 class MetricScore(BaseModel):
     score: float
     provenance: str
+    # Model metrics only: the hypotheses whose inputs the model's encoder cut.
+    truncated: int | None = None
 
 
 class TextScoreResponse(BaseModel):
     metrics: dict[str, MetricScore]
 
 
-@app.post("/api/v1/text", dependencies=AUTH)
-def score_text(request: TextScoreRequest) -> TextScoreResponse:
+def _model_metrics(
+    names: list[str],
+    request: Request,
+    client: httpx.Client,
+    authorization: str,
+) -> set[str]:
+    """The names, among those that are not the service's own metrics, that
+    the LLM gateway lists as a model or an alias. Asks the gateway only when
+    there is such a name."""
+    asked = [n for n in names if n not in TEXT_METRICS and n not in ACCEPTED_METRICS]
+    if not asked:
+        return set()
+    return set(asked) & served_names(request.app.state.gateway_url, client, authorization)
+
+
+def _check_sources(sources: list[str] | None, count: int) -> None:
+    if sources is not None and len(sources) != count:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"the number of sources ({len(sources)}) must match the "
+                f"number of hypotheses ({count})"
+            ),
+        )
+
+
+@app.post("/api/v1/text", dependencies=AUTH, response_model_exclude_none=True)
+def score_text(
+    request: TextScoreRequest,
+    http_request: Request,
+    authorization: str | None = Header(None),
+    gateway: httpx.Client = Depends(gateway_client),
+) -> TextScoreResponse:
     """Scores a corpus of hypotheses against their references.
 
     `references[i]` is the list of references for `hypotheses[i]`, of
     length one when there is a single reference. Answers one corpus score
-    per metric asked, each paired with what produced it.
+    per metric asked, each paired with what produced it. A metric that is
+    not one of the service's own is a translation quality model the LLM
+    gateway serves (such as `comet`); `sources` go to it, and `references`
+    may be empty when only such metrics are asked.
     """
     if not request.hypotheses:
         raise HTTPException(status_code=422, detail="hypotheses must not be empty")
@@ -74,7 +115,8 @@ def score_text(request: TextScoreRequest) -> TextScoreResponse:
             detail="metrics must not be empty: send at least one metric",
         )
 
-    if len(request.references) != len(request.hypotheses):
+    own = [name for name in request.metrics if name in TEXT_METRICS]
+    if (own or request.references) and len(request.references) != len(request.hypotheses):
         raise HTTPException(
             status_code=422,
             detail=(
@@ -94,15 +136,36 @@ def score_text(request: TextScoreRequest) -> TextScoreResponse:
                 ),
             )
 
-    unknown = [name for name in request.metrics if name not in TEXT_METRICS]
+    _check_sources(request.sources, len(request.hypotheses))
+
+    models = _model_metrics(request.metrics, http_request, gateway, authorization)
+    unknown = [name for name in request.metrics if name not in TEXT_METRICS and name not in models]
     if unknown:
         raise HTTPException(
             status_code=422,
-            detail=f"unknown metric(s) requested: {', '.join(unknown)}",
+            detail=(
+                f"unknown metric(s) requested: {', '.join(unknown)}; a metric "
+                f"is one of {', '.join(sorted(TEXT_METRICS))}, or a translation "
+                "quality model the LLM gateway serves, such as comet"
+            ),
         )
+    for name in models:
+        single_references(name, request.references)
 
     scores: dict[str, MetricScore] = {}
     for name in request.metrics:
+        if name in models:
+            result = score_segments(
+                http_request.app.state.gateway_url, gateway, authorization, name,
+                request.hypotheses, request.sources,
+                single_references(name, request.references),
+            )
+            scores[name] = MetricScore(
+                score=result.system_score,
+                provenance=result.provenance,
+                truncated=result.truncated,
+            )
+            continue
         if name in SACREBLEU_METRICS:
             value, provenance = score_sacrebleu(
                 name, request.hypotheses, request.references
@@ -221,6 +284,8 @@ class CompareRequest(BaseModel):
     hypotheses_a: list[str] = []
     hypotheses_b: list[str] = []
     references: list[list[str]] = []
+    # The source of each item, for the model metrics that read it.
+    sources: list[str] | None = None
     metric: str
     # Any, so a bad sample count or seed is refused with a 422 that says what
     # to send. No default: a request without a seed is refused.
@@ -248,14 +313,47 @@ class CompareResponse(BaseModel):
 
 
 @app.post("/api/v1/compare", dependencies=AUTH)
-def compare_route(payload: CompareRequest) -> CompareResponse:
+def compare_route(
+    payload: CompareRequest,
+    http_request: Request,
+    authorization: str | None = Header(None),
+    gateway: httpx.Client = Depends(gateway_client),
+) -> CompareResponse:
     """Compares two systems on one metric by paired bootstrap.
 
     Answers each system's score with its 95% interval, the difference
     (first minus second) with its interval, the share of samples in which
     the first beats the second, the significance, the provenance of the
-    metric and the method. Nothing of the request is kept.
+    metric and the method. Nothing of the request is kept. A metric that is
+    not one of the service's own is a translation quality model the LLM
+    gateway serves (such as `comet`): each system's items are scored once
+    by the model, and the samples resample those scores.
     """
+    if payload.metric not in ACCEPTED_METRICS:
+        try:
+            check_run(payload.hypotheses_a, payload.hypotheses_b, payload.references,
+                      payload.samples, payload.seed, references_required=False)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error))
+        _check_sources(payload.sources, len(payload.hypotheses_a))
+        if payload.metric not in _model_metrics([payload.metric], http_request, gateway, authorization):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"unknown metric '{payload.metric}': send one of "
+                    f"{', '.join(ACCEPTED_METRICS)}, or a translation quality "
+                    "model the LLM gateway serves, such as comet"
+                ),
+            )
+        references = single_references(payload.metric, payload.references)
+        url = http_request.app.state.gateway_url
+        a = score_segments(url, gateway, authorization, payload.metric,
+                           payload.hypotheses_a, payload.sources, references)
+        b = score_segments(url, gateway, authorization, payload.metric,
+                           payload.hypotheses_b, payload.sources, references)
+        return CompareResponse(**compare_segment_scores(
+            payload.metric, a.scores, b.scores, payload.samples, payload.seed, a.provenance))
+
     try:
         result = compare_systems(
             payload.metric,

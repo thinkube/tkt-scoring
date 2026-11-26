@@ -38,8 +38,9 @@ curl https://scoring.<domain>/health
 is a single reference) and `metrics` (the metric keys wanted). It answers,
 for each metric asked, that metric's corpus score and what produced it —
 the sacreBLEU signature for a sacreBLEU metric, the ROUGE implementation
-and version for a ROUGE metric. The metric keys a caller may ask for are
-exactly: `bleu`, `chrf`, `chrf++`, `ter`, `rouge1`, `rouge2`, `rougeL`.
+and version for a ROUGE metric. The service's own metric keys are exactly:
+`bleu`, `chrf`, `chrf++`, `ter`, `rouge1`, `rouge2`, `rougeL`. Any other key
+is a model metric (see [Model metrics](#model-metrics-comet)).
 
 ### Example: POST /api/v1/text
 
@@ -87,6 +88,61 @@ removing the articles a, an and the, and collapsing whitespace, exactly as
 SQuAD computes it. Every refusal on these routes is a 422 with a message naming the
 problem: for text, an empty `metrics` list, an empty reference group or an
 unknown metric; for answers, no items or an item with no accepted answers.
+
+### Model metrics (COMET)
+
+A model metric is scored by a translation quality model that the LLM
+gateway serves, such as `comet` (Unbabel/wmt22-comet-da). Its key is the
+name of the model, or of its alias, as the gateway's `GET /v1/models` lists
+it. A model metric is offered only while its model is loaded on the
+gateway. Otherwise it is an unknown metric.
+
+- The request also takes `sources`, the source of each hypothesis. A model
+  that reads the source needs them.
+- A model metric takes one reference per item. A model that reads no
+  reference, such as `cometkiwi`, is asked with `"references": []`, and
+  alone or with other model metrics like it, because the service's own
+  metrics need references.
+- The answer's `score` is the model's system score, the mean of its
+  per-hypothesis scores, on the model's own scale. For COMET this is about 0
+  to 1, not 0 to 100.
+- `provenance` names the model and its MLflow version, its encoder and the
+  version of unbabel-comet.
+- `truncated` counts the hypotheses whose inputs are longer than the
+  model's encoder reads (512 tokens). The model cut those inputs, so their
+  scores read only the start of the text.
+
+The caller's token goes on to the gateway. The service needs the gateway's
+address, `LLM_GATEWAY_URL`, which a deployment through Control fills in.
+The gateway's refusal (a model not loaded, a missing input) is answered as
+a 422 with its message.
+
+### Example: POST /api/v1/text with COMET
+
+```bash
+curl -X POST https://scoring.<domain>/api/v1/text \
+  -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' \
+  -d '{"hypotheses": ["El gato se sentó en la alfombra."], "sources": ["The cat sat on the mat."], "references": [["El gato se sentó en la alfombra."]], "metrics": ["comet", "chrf"]}'
+```
+
+Answer (200), with the COMET score shortened here:
+
+```json
+{
+  "metrics": {
+    "comet": {
+      "score": 0.98,
+      "provenance": "Unbabel/wmt22-comet-da (MLflow version 1), encoder FacebookAI/xlm-roberta-large (MLflow version 1), unbabel-comet 2.2.7",
+      "truncated": 0
+    },
+    "chrf": {
+      "score": 100.0,
+      "provenance": "nrefs:1|case:mixed|eff:yes|nc:6|nw:0|space:no|version:2.6.0"
+    }
+  }
+}
+```
 
 ### Example: POST /api/v1/answers
 
@@ -228,8 +284,11 @@ answers `system_a` and `system_b`, each a `score` with its 95% interval
 `share_a_beats_b` (the share of samples in which the first system beats the
 second; for `ter` beating means a lower score), `significant` (true only
 when the difference interval excludes zero), the `provenance` of the metric
-and the `method`. The metric keys accepted are exactly: `bleu`, `chrf`,
-`chrf++`, `ter`, `rouge1`, `rouge2`, `rougeL`, `exact_match`, `token_f1`. It
+and the `method`. The service's own metric keys are exactly: `bleu`, `chrf`,
+`chrf++`, `ter`, `rouge1`, `rouge2`, `rougeL`, `exact_match`, `token_f1`.
+A model metric such as `comet` is accepted too, with `sources` as for
+`/api/v1/text`. The model scores each system's items once, and the samples
+resample those per-item scores; a system's score is their mean. It
 refuses bad requests with 422 and a message saying what to send. A
 difference whose interval includes zero is not a gain. See
 [the how-to](docs/i-can-compare-two-systems-and-see-whether-the-difference-is-real.md).
@@ -289,11 +348,14 @@ Answer (200):
 - **Comparing two systems:** paired bootstrap for any text or answers
   metric, through `POST /api/v1/compare`, with 95% intervals and
   significance. A difference whose interval includes zero is not a gain.
+- **Model metrics:** COMET, and any translation quality model the LLM
+  gateway serves, through `POST /api/v1/text` and `POST /api/v1/compare`.
 
 ### Which metric for which kind of AI output
 
 - **Translation:** `bleu`, `chrf`, `chrf++` and `ter` through
-  `POST /api/v1/text`. Use `chrf` or `chrf++` for morphologically rich
+  `POST /api/v1/text`, and `comet`, which reads the meaning of the source,
+  the translation and the reference, not only their shared words. Use `chrf` or `chrf++` for morphologically rich
   languages, where one word has many forms and character overlap is fairer
   than whole-word overlap. `ter` is edit distance: the edits needed to turn
   the output into the reference, so lower is better.
@@ -317,12 +379,12 @@ Answer (200):
 
 Version 1 does not judge open-ended output well, such as free-form chat or
 reasoning answers, where many different outputs are right. That is for the
-[later milestones](#later-milestones) named below: model-based metrics
-(COMET, MetricX, BERTScore) and LLM-as-judge.
+[later milestones](#later-milestones) named below: MetricX, BERTScore and
+LLM-as-judge.
 
 ## Later milestones
 
-- Model-based metrics on GPU: COMET or MetricX, and BERTScore.
+- MetricX and BERTScore, as models the LLM gateway serves, like COMET.
 - LLM-as-judge, through the LLM Gateway.
 - Named test sets, stored and reused.
 
@@ -349,9 +411,11 @@ Components page (or the `install_optional_component` MCP tool), which deploys
 this template into the namespace `scoring`. The service is then at
 `https://scoring.<domain>`.
 
-The running service needs the setting `THINKUBE_CONTROL_URL`, the address of Thinkube Control
-(for example `https://control.<domain>`), and will not start without it. It is
-declared in `thinkube.yaml`, so a deployment through Control fills it in.
+The running service needs two settings and will not start without them:
+`THINKUBE_CONTROL_URL`, the address of Thinkube Control (for example
+`https://control.<domain>`), and `LLM_GATEWAY_URL`, the address of the LLM
+gateway. Both are declared in `thinkube.yaml`, so a deployment through
+Control fills them in.
 
 A change is deployed by pushing it and redeploying the installed component
 from this template: the `redeploy_template` MCP tool with the name `scoring`,
