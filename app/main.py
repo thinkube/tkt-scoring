@@ -7,6 +7,7 @@ import os
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
+import anyio.from_thread
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel
@@ -163,6 +164,7 @@ def score_text(
                 http_request.app.state.gateway_url, gateway, authorization, name,
                 request.hypotheses, request.sources,
                 single_references(name, request.references),
+                caller_gone=lambda: anyio.from_thread.run(http_request.is_disconnected),
             )
             scores[name] = MetricScore(
                 score=result.system_score,

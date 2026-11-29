@@ -12,6 +12,7 @@ the gateway, which checks it with Thinkube Control as this service does.
 """
 
 from dataclasses import dataclass
+from typing import Callable
 
 import httpx
 from fastapi import HTTPException
@@ -80,6 +81,7 @@ def score_segments(
     hypotheses: list[str],
     sources: list[str] | None,
     references: list[str] | None,
+    caller_gone: Callable[[], bool] = lambda: False,
 ) -> SegmentScores:
     """Scores each hypothesis with the model the metric names.
 
@@ -87,12 +89,19 @@ def score_segments(
     references; the system score is the mean of all the per-hypothesis
     scores, as the model's own system score is. A refusal of the gateway or
     the model (a model that is not loaded, an input the model needs or does
-    not read) is a 422 carrying its message.
+    not read) is a 422 carrying its message. Before each part `caller_gone`
+    is asked whether the caller closed its connection; when it did, no more
+    parts are sent, so a stopped caller does not keep the model busy.
     """
-    parts = [_score_part(gateway_url, client, authorization, metric, hypotheses[start:start + PART],
-                         None if sources is None else sources[start:start + PART],
-                         None if references is None else references[start:start + PART])
-             for start in range(0, len(hypotheses), PART)]
+    starts = range(0, len(hypotheses), PART)
+    parts = []
+    for done, start in enumerate(starts):
+        if caller_gone():
+            raise HTTPException(status_code=499, detail=f"the caller closed the connection: the metric {metric} "
+                                                        f"stopped after {done} of {len(starts)} parts")
+        parts.append(_score_part(gateway_url, client, authorization, metric, hypotheses[start:start + PART],
+                                 None if sources is None else sources[start:start + PART],
+                                 None if references is None else references[start:start + PART]))
     provenances = {p.provenance for p in parts}
     if len(provenances) > 1:
         raise HTTPException(status_code=502, detail=f"the metric {metric} was answered by different models while "

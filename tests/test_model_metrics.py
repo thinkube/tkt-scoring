@@ -222,3 +222,22 @@ def test_compare_with_scores_refuses_what_it_cannot_run(client, body, message):
                       json={"metric": "comet", "samples": 10, "seed": 13, **body})
     assert res.status_code == 422
     assert message in res.json()["detail"]
+
+
+# A caller that closed its connection gets no more parts sent to the model: the
+# parts already sent are the only ones the gateway receives.
+def test_a_gone_caller_stops_the_parts(comet):
+    from app.gateway import PART, score_segments
+    asked = []
+
+    def gone():
+        asked.append(True)
+        return len(asked) > 1
+
+    hyps = ["el gato"] * (PART * 3)
+    with comet.client() as http:
+        with pytest.raises(Exception) as stopped:
+            score_segments("http://gateway", http, "Bearer tk_caller", "comet", hyps, hyps, hyps, caller_gone=gone)
+    assert stopped.value.status_code == 499
+    assert "stopped after 1 of 3 parts" in stopped.value.detail
+    assert len(_quality_calls(comet)) == 1
