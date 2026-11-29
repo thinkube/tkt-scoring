@@ -111,6 +111,9 @@ gateway. Otherwise it is an unknown metric.
 - `truncated` counts the hypotheses whose inputs are longer than the
   model's encoder reads (512 tokens). The model cut those inputs, so their
   scores read only the start of the text.
+- The service sends the hypotheses to the gateway in parts of 200, so that
+  no request waits longer than the gateway waits for its backend; the score
+  is the same as in one request.
 
 The caller's token goes on to the gateway. The service needs the gateway's
 address, `LLM_GATEWAY_URL`, which a deployment through Control fills in.

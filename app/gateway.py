@@ -18,6 +18,9 @@ from fastapi import HTTPException
 
 MODELS_PATH = "/v1/models"
 QUALITY_PATH = "/v1/translation-quality"
+# Hypotheses per request to the gateway: the gateway waits a limited time for its backend, and a large model
+# (XCOMET-XL) scores a few hundred items in a minute or two
+PART = 200
 
 
 @dataclass
@@ -80,9 +83,27 @@ def score_segments(
 ) -> SegmentScores:
     """Scores each hypothesis with the model the metric names.
 
-    A refusal of the gateway or the model (a model that is not loaded, an
-    input the model needs or does not read) is a 422 carrying its message.
+    The hypotheses go to the gateway in parts of PART, with their sources and
+    references; the system score is the mean of all the per-hypothesis
+    scores, as the model's own system score is. A refusal of the gateway or
+    the model (a model that is not loaded, an input the model needs or does
+    not read) is a 422 carrying its message.
     """
+    parts = [_score_part(gateway_url, client, authorization, metric, hypotheses[start:start + PART],
+                         None if sources is None else sources[start:start + PART],
+                         None if references is None else references[start:start + PART])
+             for start in range(0, len(hypotheses), PART)]
+    provenances = {p.provenance for p in parts}
+    if len(provenances) > 1:
+        raise HTTPException(status_code=502, detail=f"the metric {metric} was answered by different models while "
+                                                    f"one request was scored: {sorted(provenances)}")
+    scores = [score for p in parts for score in p.scores]
+    return SegmentScores(scores=scores, system_score=sum(scores) / len(scores),
+                         truncated=sum(p.truncated for p in parts), provenance=parts[0].provenance)
+
+
+def _score_part(gateway_url, client, authorization, metric, hypotheses, sources, references) -> SegmentScores:
+    """One request of score_segments to the gateway."""
     body: dict = {"model": metric, "hypotheses": hypotheses}
     if sources is not None:
         body["sources"] = sources

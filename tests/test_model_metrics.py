@@ -59,6 +59,25 @@ def test_text_scores_a_model_metric_through_the_gateway(client, comet):
     assert all(c.headers["Authorization"] == "Bearer tk_caller" for c in comet.calls)
 
 
+# A large set goes to the gateway in parts of PART hypotheses, each with its
+# own sources and references; the scores come back in order, and the system
+# score is the mean over all of them.
+def test_a_large_set_is_scored_in_parts(client, comet, monkeypatch):
+    from app import gateway
+
+    monkeypatch.setattr(gateway, "PART", 2)
+    hyps = HYPS + ["el gato"]
+    refs = REFS + [["un gato"]]
+    res = client.post("/api/v1/text", headers={"Authorization": "Bearer tk_caller"}, json={
+        "hypotheses": hyps, "references": refs, "sources": SRCS + ["a cat"], "metrics": ["comet"]})
+    assert res.status_code == 200, res.text
+    assert res.json()["metrics"]["comet"]["score"] == pytest.approx((0.9 + 0.5 + 0.9 + 0.5) / 4)
+    sent = _quality_calls(comet)
+    assert [c["hypotheses"] for c in sent] == [hyps[:2], hyps[2:]]
+    assert [c["sources"] for c in sent] == [SRCS[:2], [SRCS[2], "a cat"]]
+    assert [c["references"] for c in sent] == [["el gato", "el perro"], ["la casa", "un gato"]]
+
+
 # A name the gateway does not list is an unknown metric, and nothing is scored.
 def test_text_refuses_a_name_the_gateway_does_not_list(client, fake_gateway):
     res = client.post("/api/v1/text", json={
