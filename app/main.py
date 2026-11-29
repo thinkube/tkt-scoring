@@ -51,6 +51,8 @@ class TextScoreRequest(BaseModel):
     metrics: list[str]
     # The source of each hypothesis, for the model metrics that read it.
     sources: list[str] | None = None
+    # True: a model metric's answer also holds the score of each hypothesis.
+    segments: bool = False
 
 
 class MetricScore(BaseModel):
@@ -58,6 +60,8 @@ class MetricScore(BaseModel):
     provenance: str
     # Model metrics only: the hypotheses whose inputs the model's encoder cut.
     truncated: int | None = None
+    # Model metrics, when the request asks for segments: each hypothesis's score, in order.
+    segment_scores: list[float] | None = None
 
 
 class TextScoreResponse(BaseModel):
@@ -164,6 +168,7 @@ def score_text(
                 score=result.system_score,
                 provenance=result.provenance,
                 truncated=result.truncated,
+                segment_scores=result.scores if request.segments else None,
             )
             continue
         if name in SACREBLEU_METRICS:
@@ -291,6 +296,12 @@ class CompareRequest(BaseModel):
     # to send. No default: a request without a seed is refused.
     samples: Any
     seed: Any
+    # Per-item scores of a model metric, from /api/v1/text with segments, in
+    # place of the outputs: the samples resample them and no model is asked.
+    # `provenance` then says what produced them.
+    scores_a: list[float] | None = None
+    scores_b: list[float] | None = None
+    provenance: str | None = None
 
 
 class IntervalScore(BaseModel):
@@ -329,6 +340,26 @@ def compare_route(
     gateway serves (such as `comet`): each system's items are scored once
     by the model, and the samples resample those scores.
     """
+    if payload.scores_a is not None or payload.scores_b is not None:
+        if payload.scores_a is None or payload.scores_b is None:
+            raise HTTPException(status_code=422, detail="send both scores_a and scores_b")
+        if payload.hypotheses_a or payload.hypotheses_b or payload.references:
+            raise HTTPException(
+                status_code=422,
+                detail="send either scores (scores_a, scores_b) or outputs to score, not both")
+        if not payload.provenance:
+            raise HTTPException(
+                status_code=422,
+                detail="provenance is required with scores: send what produced them, as /api/v1/text names it")
+        try:
+            check_run([""] * len(payload.scores_a), [""] * len(payload.scores_b), [],
+                      payload.samples, payload.seed, references_required=False)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error).replace("outputs", "scores"))
+        return CompareResponse(**compare_segment_scores(
+            payload.metric, payload.scores_a, payload.scores_b, payload.samples, payload.seed,
+            payload.provenance))
+
     if payload.metric not in ACCEPTED_METRICS:
         try:
             check_run(payload.hypotheses_a, payload.hypotheses_b, payload.references,

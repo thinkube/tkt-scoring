@@ -111,6 +111,9 @@ gateway. Otherwise it is an unknown metric.
 - `truncated` counts the hypotheses whose inputs are longer than the
   model's encoder reads (512 tokens). The model cut those inputs, so their
   scores read only the start of the text.
+- With `"segments": true` a model metric's answer also holds
+  `segment_scores`, the score of each hypothesis in order. They can be
+  compared later without scoring again (`/api/v1/compare` with scores).
 - The service sends the hypotheses to the gateway in parts of 200, so that
   no request waits longer than the gateway waits for its backend; the score
   is the same as in one request.
@@ -291,8 +294,12 @@ and the `method`. The service's own metric keys are exactly: `bleu`, `chrf`,
 `chrf++`, `ter`, `rouge1`, `rouge2`, `rougeL`, `exact_match`, `token_f1`.
 A model metric such as `comet` is accepted too, with `sources` as for
 `/api/v1/text`. The model scores each system's items once, and the samples
-resample those per-item scores; a system's score is their mean. It
-refuses bad requests with 422 and a message saying what to send. A
+resample those per-item scores; a system's score is their mean. Per-item
+scores kept from `/api/v1/text` with `"segments": true` can be sent in place
+of the outputs, as `scores_a` and `scores_b` with the `provenance` that
+`/api/v1/text` gave them: the samples resample them and no model is asked,
+so one scoring of each system serves every comparison and every subset of
+its items. It refuses bad requests with 422 and a message saying what to send. A
 difference whose interval includes zero is not a gain. See
 [the how-to](docs/i-can-compare-two-systems-and-see-whether-the-difference-is-real.md).
 

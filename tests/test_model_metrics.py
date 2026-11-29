@@ -181,3 +181,44 @@ def test_compare_refuses_a_name_the_gateway_does_not_list(client, fake_gateway):
     assert res.status_code == 422
     assert "unknown metric 'comet'" in res.json()["detail"]
     assert "chrf" in res.json()["detail"]
+
+
+# With segments, a model metric's answer holds each hypothesis's score in order.
+def test_text_gives_the_score_of_each_hypothesis_on_request(client, comet):
+    res = client.post("/api/v1/text", headers={"Authorization": "Bearer tk_caller"}, json={
+        "hypotheses": HYPS, "references": REFS, "sources": SRCS, "metrics": ["comet"], "segments": True})
+    assert res.status_code == 200, res.text
+    assert res.json()["metrics"]["comet"]["segment_scores"] == pytest.approx([0.9, 0.5, 0.9])
+    plain = client.post("/api/v1/text", headers={"Authorization": "Bearer tk_caller"}, json={
+        "hypotheses": HYPS, "references": REFS, "sources": SRCS, "metrics": ["comet"]})
+    assert "segment_scores" not in plain.json()["metrics"]["comet"]
+
+
+# Kept per-item scores are compared by the same bootstrap as outputs the model
+# scores, and no model is asked.
+def test_compare_takes_per_item_scores_and_asks_no_model(client, comet):
+    hyps_b = ["el gato", "el perro", "una casa"]
+    by_outputs = client.post("/api/v1/compare", headers={"Authorization": "Bearer tk_caller"}, json={
+        "hypotheses_a": HYPS, "hypotheses_b": hyps_b, "references": REFS, "sources": SRCS,
+        "metric": "comet", "samples": 200, "seed": 13}).json()
+    asked = len(comet.calls)
+    by_scores = client.post("/api/v1/compare", headers={"Authorization": "Bearer tk_caller"}, json={
+        "scores_a": [0.9, 0.5, 0.9], "scores_b": [0.9, 0.9, 0.5], "metric": "comet", "samples": 200,
+        "seed": 13, "provenance": by_outputs["provenance"]}).json()
+    assert len(comet.calls) == asked
+    for key in ("system_a", "system_b", "difference", "share_a_beats_b", "significant", "provenance"):
+        assert by_scores[key] == by_outputs[key]
+
+
+@pytest.mark.parametrize("body, message", [
+    ({"scores_a": [0.5]}, "both scores_a and scores_b"),
+    ({"scores_a": [0.5], "scores_b": [0.4], "hypotheses_a": ["x"], "hypotheses_b": ["y"]}, "not both"),
+    ({"scores_a": [0.5], "scores_b": [0.4]}, "provenance is required"),
+    ({"scores_a": [0.5], "scores_b": [0.4, 0.3], "provenance": "comet"}, "same number of scores"),
+    ({"scores_a": [], "scores_b": [], "provenance": "comet"}, "scores must not be empty"),
+])
+def test_compare_with_scores_refuses_what_it_cannot_run(client, body, message):
+    res = client.post("/api/v1/compare", headers={"Authorization": "Bearer tk_caller"},
+                      json={"metric": "comet", "samples": 10, "seed": 13, **body})
+    assert res.status_code == 422
+    assert message in res.json()["detail"]
