@@ -380,10 +380,11 @@ def compare_route(
             )
         references = single_references(payload.metric, payload.references)
         url = http_request.app.state.gateway_url
+        gone = lambda: anyio.from_thread.run(http_request.is_disconnected)  # noqa: E731
         a = score_segments(url, gateway, authorization, payload.metric,
-                           payload.hypotheses_a, payload.sources, references)
+                           payload.hypotheses_a, payload.sources, references, caller_gone=gone)
         b = score_segments(url, gateway, authorization, payload.metric,
-                           payload.hypotheses_b, payload.sources, references)
+                           payload.hypotheses_b, payload.sources, references, caller_gone=gone)
         return CompareResponse(**compare_segment_scores(
             payload.metric, a.scores, b.scores, payload.samples, payload.seed, a.provenance))
 

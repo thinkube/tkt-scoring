@@ -81,7 +81,7 @@ def score_segments(
     hypotheses: list[str],
     sources: list[str] | None,
     references: list[str] | None,
-    caller_gone: Callable[[], bool] = lambda: False,
+    caller_gone: Callable[[], bool],
 ) -> SegmentScores:
     """Scores each hypothesis with the model the metric names.
 

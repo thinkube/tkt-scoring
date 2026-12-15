@@ -163,6 +163,21 @@ def test_compare_bootstraps_a_model_metrics_item_scores(client, comet):
     assert 0 < body["share_a_beats_b"] <= 1
 
 
+# A compare whose caller closed its connection sends the model no part.
+def test_compare_sends_no_part_for_a_gone_caller(client, comet, monkeypatch):
+    from starlette.requests import Request
+
+    async def gone(self):
+        return True
+
+    monkeypatch.setattr(Request, "is_disconnected", gone)
+    res = client.post("/api/v1/compare", json={
+        "hypotheses_a": ["el gato", "el perro", "la casa"], "hypotheses_b": HYPS,
+        "references": REFS, "sources": SRCS, "metric": "comet", "samples": 200, "seed": 7})
+    assert res.status_code == 499, res.text
+    assert _quality_calls(comet) == []
+
+
 # The same seed gives the same numbers.
 def test_compare_with_a_model_metric_is_repeatable(client, comet):
     payload = {"hypotheses_a": ["el gato", "el perro", "la casa"], "hypotheses_b": HYPS,
